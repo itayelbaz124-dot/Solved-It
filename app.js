@@ -1,10 +1,12 @@
-function safeParseJson(text) {
+function safeParseJson(text, fallback = null) {
   try {
     return JSON.parse(text);
   } catch (_) {
-    return null;
+    return fallback;
   }
-}const T = {
+}
+
+const T = {
   he: {
     logo: '<span class="brand-mark"><span>פתר</span>תי</span><span class="brand-issue">MANUAL // 147</span>',
     kicker: 'מאגר פתרונות מעשיים // עברית & ENGLISH',
@@ -220,7 +222,7 @@ function expandQueryTokens(q) {
   });
 }
 
-// Pluggable Backend Sync Adapter (works locally with localStorage and can be wired to Supabase/Firebase REST endpoint)
+// Pluggable Backend Sync Adapter
 const BackendSync = {
   supabaseUrl: 'https://fubymqllcezegobsbaud.supabase.co',
   functionsUrl: 'https://fubymqllcezegobsbaud.functions.supabase.co',
@@ -234,11 +236,26 @@ const BackendSync = {
       });
       if (res.ok) {
         const data = await res.json();
+        const u = data.user || data || {};
+        const rawStart = u.trial_started_at || u.startTs || data.startTs;
+        const parsedMs = typeof rawStart === 'number'
+          ? rawStart
+          : (rawStart ? new Date(rawStart).getTime() : NaN);
+        const startTs = Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : Date.now();
+        const isSubscribed = Boolean(
+          data.isSubscribed ?? u.isSubscribed ?? (u.subscription_status === 'active')
+        );
+
+        let reg = safeParseJson(localStorage.getItem('patarti_phones'), {});
+        if (!reg || typeof reg !== 'object') reg = {};
+        reg[phone] = startTs;
+        try { localStorage.setItem('patarti_phones', JSON.stringify(reg)); } catch (e) {}
+
         return {
-          email: data.email || email,
-          phone: data.phone || phone,
-          startTs: Number(data.startTs),
-          isSubscribed: Boolean(data.isSubscribed)
+          email: u.email || data.email || email,
+          phone: u.phone || data.phone || phone,
+          startTs,
+          isSubscribed
         };
       }
     } catch (e) {
@@ -246,7 +263,9 @@ const BackendSync = {
     }
 
     let reg = safeParseJson(localStorage.getItem('patarti_phones'), {});
-    const startTs = reg[phone] ? Number(reg[phone]) : Date.now();
+    if (!reg || typeof reg !== 'object') reg = {};
+    const existingTs = Number(reg[phone]);
+    const startTs = Number.isFinite(existingTs) && existingTs > 0 ? existingTs : Date.now();
     reg[phone] = startTs;
     try { localStorage.setItem('patarti_phones', JSON.stringify(reg)); } catch (e) {}
     return { email, phone, startTs, isSubscribed: false };
@@ -266,27 +285,6 @@ const BackendSync = {
   }
 };
 
-async function handleSubscriptionClick(plan = 'monthly_19_90') {
-  if (!user) return;
-  try {
-    const data = await BackendSync.createCheckout1990({
-      email: user.email,
-      phone: user.phone,
-      plan
-    });
-    if (data && data.checkoutUrl) {
-      window.location.href = data.checkoutUrl;
-      return;
-    }
-  } catch (e) {
-    // במצב פיתוח/דמו ללא שרת סליקה פעיל — מאפשר להדגים הפעלה מקומית
-  }
-  member = !member;
-  store.set('member', member ? '1' : '0');
-  if (member && location.hash === '#plans') location.hash = '#home';
-  render();
-}
-
 const TRIAL_MS = 48 * 60 * 60 * 1000;
 
 const store = {
@@ -304,20 +302,25 @@ let settingsOpen = false;
 let inlineVideoOpen = false;
 let activeGuideId = null;
 
-let done = {};
-try { done = JSON.parse(store.get('done') || '{}') || {}; } catch (e) { done = {}; }
+let done = safeParseJson(store.get('done'), {});
+if (!done || typeof done !== 'object') done = {};
 
-let bookmarks = {};
-try { bookmarks = JSON.parse(store.get('patarti_bookmarks') || '{}') || {}; } catch (e) { bookmarks = {}; }
+let bookmarks = safeParseJson(store.get('patarti_bookmarks'), {});
+if (!bookmarks || typeof bookmarks !== 'object') bookmarks = {};
 
-let viewedGuides = {};
-try { viewedGuides = JSON.parse(store.get('patarti_viewed') || '{}') || {}; } catch (e) { viewedGuides = {}; }
+let viewedGuides = safeParseJson(store.get('patarti_viewed'), {});
+if (!viewedGuides || typeof viewedGuides !== 'object') viewedGuides = {};
 
-let user = null;
-try { user = JSON.parse(store.get('patarti_user') || 'null'); } catch (e) { user = null; }
+let user = safeParseJson(store.get('patarti_user'), null);
+if (user && (!Number.isFinite(Number(user.startTs)) || Number(user.startTs) <= 0)) {
+  const reg = safeParseJson(store.get('patarti_phones'), {});
+  const fromReg = reg && reg[user.phone] ? Number(reg[user.phone]) : NaN;
+  user.startTs = Number.isFinite(fromReg) && fromReg > 0 ? fromReg : Date.now();
+  store.set('patarti_user', JSON.stringify(user));
+}
 
 // Pending OTP verification state
-let pendingReg = null; // { email, phone, code }
+let pendingReg = null;
 
 let ui = {
   theme: store.get('ui_theme') || 'auto',
@@ -351,8 +354,10 @@ function normalizePhone(raw) {
 }
 
 function getTrialRemainingMs() {
-  if (!user || !user.startTs) return TRIAL_MS;
-  const elapsed = Date.now() - Number(user.startTs);
+  if (!user) return TRIAL_MS;
+  const startMs = Number(user.startTs);
+  if (!Number.isFinite(startMs) || startMs <= 0) return TRIAL_MS;
+  const elapsed = Date.now() - startMs;
   return Math.max(0, TRIAL_MS - elapsed);
 }
 
@@ -377,6 +382,27 @@ const cn = id => {
   const found = C.find(c => c[0] === id);
   return found ? found[lang === 'he' ? 1 : 2] : id;
 };
+
+async function handleSubscriptionClick(plan = 'monthly_19_90') {
+  if (!user) return;
+  try {
+    const data = await BackendSync.createCheckout1990({
+      email: user.email,
+      phone: user.phone,
+      plan
+    });
+    if (data && data.checkoutUrl) {
+      window.location.href = data.checkoutUrl;
+      return;
+    }
+  } catch (e) {
+    // במצב פיתוח/דמו ללא שרת סליקה פעיל — מאפשר להדגים הפעלה מקומית
+  }
+  member = !member;
+  store.set('member', member ? '1' : '0');
+  if (member && location.hash === '#plans') location.hash = '#home';
+  render();
+}
 
 function updateTrialPill() {
   const pill = $('trial-pill');
@@ -659,8 +685,8 @@ function renderModals() {
       member = false;
       store.set('member', '0');
       user.startTs = newStart;
-      let reg = {};
-      try { reg = JSON.parse(store.get('patarti_phones') || '{}') || {}; } catch (e) {}
+      let reg = safeParseJson(store.get('patarti_phones'), {});
+      if (!reg || typeof reg !== 'object') reg = {};
       reg[user.phone] = newStart;
       store.set('patarti_user', JSON.stringify(user));
       store.set('patarti_phones', JSON.stringify(reg));
