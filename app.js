@@ -216,17 +216,70 @@ function expandQueryTokens(q) {
 
 // Pluggable Backend Sync Adapter (works locally with localStorage and can be wired to Supabase/Firebase REST endpoint)
 const BackendSync = {
-  endpoint: '', // Set your Supabase / Cloud Function URL here in production
+  supabaseUrl: 'https://fubymqllcezegobsbaud.supabase.co',
+  functionsUrl: 'https://fubymqllcezegobsbaud.functions.supabase.co',
+
   async registerOrFetchTrial(email, phone) {
-    // Local fallback registry keyed by normalized phone number
-    let reg = {};
-    try { reg = JSON.parse(localStorage.getItem('patarti_phones') || '{}') || {}; } catch (e) { reg = {}; }
+    try {
+      const res = await fetch(`${this.functionsUrl}/sync-user`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, phone })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return {
+          email: data.email || email,
+          phone: data.phone || phone,
+          startTs: Number(data.startTs),
+          isSubscribed: Boolean(data.isSubscribed)
+        };
+      }
+    } catch (e) {
+      // Fallback מקומי אם הפונקציה בשרת עדיין לא הועלתה
+    }
+
+    let reg = safeParseJson(localStorage.getItem('patarti_phones'), {});
     const startTs = reg[phone] ? Number(reg[phone]) : Date.now();
     reg[phone] = startTs;
     try { localStorage.setItem('patarti_phones', JSON.stringify(reg)); } catch (e) {}
-    return { email, phone, startTs };
+    return { email, phone, startTs, isSubscribed: false };
+  },
+
+  async createCheckout1990({ email, phone, plan = 'monthly_19_90' }) {
+    const amount = plan === 'yearly_199' ? 199 : 19.90;
+    const res = await fetch(`${this.functionsUrl}/create-checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, phone, plan, amount, currency: 'ILS' })
+    });
+    if (!res.ok) {
+      throw new Error('CHECKOUT_UNAVAILABLE');
+    }
+    return res.json();
   }
 };
+
+async function handleSubscriptionClick(plan = 'monthly_19_90') {
+  if (!user) return;
+  try {
+    const data = await BackendSync.createCheckout1990({
+      email: user.email,
+      phone: user.phone,
+      plan
+    });
+    if (data && data.checkoutUrl) {
+      window.location.href = data.checkoutUrl;
+      return;
+    }
+  } catch (e) {
+    // במצב פיתוח/דמו ללא שרת סליקה פעיל — מאפשר להדגים הפעלה מקומית
+  }
+  member = !member;
+  store.set('member', member ? '1' : '0');
+  if (member && location.hash === '#plans') location.hash = '#home';
+  render();
+}
 
 const TRIAL_MS = 48 * 60 * 60 * 1000;
 
@@ -501,14 +554,8 @@ function renderModals() {
         </div>
       </div>
     `;
-    const activateSub = () => {
-      member = true;
-      store.set('member', '1');
-      if (location.hash === '#plans') location.hash = '#home';
-      render();
-    };
-    $('exp-sub-m').onclick = activateSub;
-    $('exp-sub-y').onclick = activateSub;
+    $('exp-sub-m').onclick = () => handleSubscriptionClick('monthly_19_90');
+    $('exp-sub-y').onclick = () => handleSubscriptionClick('yearly_199');
     return;
   }
 
@@ -794,13 +841,9 @@ function render() {
         <div class="disclaimer">${t.demo}</div>
       </section>
     `;
-    m.querySelectorAll('.sub').forEach(b => {
-      b.onclick = () => {
-        member = !member;
-        store.set('member', member ? '1' : '0');
-        render();
-      };
-    });
+    const subBtns = m.querySelectorAll('.sub');
+    if (subBtns[0]) subBtns[0].onclick = () => handleSubscriptionClick('monthly_19_90');
+    if (subBtns[1]) subBtns[1].onclick = () => handleSubscriptionClick('yearly_199');
   } else {
     activeGuideId = null;
     m.innerHTML = `
