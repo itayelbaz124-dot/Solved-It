@@ -1,4 +1,10 @@
-const T = {
+function safeParseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    return null;
+  }
+}const T = {
   he: {
     logo: '<span class="brand-mark"><span>פתר</span>תי</span><span class="brand-issue">MANUAL // 147</span>',
     kicker: 'מאגר פתרונות מעשיים // עברית & ENGLISH',
